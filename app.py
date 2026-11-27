@@ -3265,6 +3265,167 @@ def mobile_add_customer():
 
 
 # ==========================
+# MOBILE EDIT CUSTOMER API
+# ==========================
+
+@app.route("/api/mobile/customers/<customer_id>", methods=["GET", "PUT"])
+def mobile_edit_customer(customer_id):
+    """Fetch or update one customer belonging to the authenticated admin."""
+    admin, error = _get_mobile_admin()
+    if error:
+        return jsonify({
+            "success": False,
+            "message": error,
+        }), 401
+
+    customer = Customer.query.filter_by(
+        customer_id=customer_id.strip(),
+        user_id=admin.id,
+    ).first()
+
+    if not customer:
+        return jsonify({
+            "success": False,
+            "message": "Customer not found.",
+        }), 404
+
+    if request.method == "GET":
+        return jsonify({
+            "success": True,
+            "customer": {
+                "customer_id": customer.customer_id,
+                "name": customer.name or "",
+                "mobile": customer.mobile or "",
+                "address": customer.address or "",
+                "loan_amount": float(customer.loan_amount or 0),
+                "daily_due": float(customer.daily_due or 0),
+                "total_paid": float(customer.total_paid or 0),
+                "remaining_balance": float(customer.remaining_balance or 0),
+                "status": customer.status or "Active",
+                "start_date": customer.start_date or "",
+                "end_date": customer.end_date or "",
+            },
+        }), 200
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({
+            "success": False,
+            "message": "A valid JSON request body is required.",
+        }), 400
+
+    name = str(data.get("name", "")).strip()
+    mobile = str(data.get("mobile", "")).strip()
+    address = str(data.get("address", "")).strip()
+
+    if not name:
+        return jsonify({
+            "success": False,
+            "message": "Customer name is required.",
+        }), 400
+
+    if len(name) > 200:
+        return jsonify({
+            "success": False,
+            "message": "Customer name cannot exceed 200 characters.",
+        }), 400
+
+    if len(mobile) > 20:
+        return jsonify({
+            "success": False,
+            "message": "Mobile number cannot exceed 20 characters.",
+        }), 400
+
+    try:
+        loan_amount = float(data.get("loan_amount"))
+        daily_due = float(data.get("daily_due"))
+    except (ValueError, TypeError):
+        return jsonify({
+            "success": False,
+            "message": "Loan Amount and Daily Due must be valid numbers.",
+        }), 400
+
+    # Reject NaN and infinity as well as negative values.
+    import math
+    if (
+        not math.isfinite(loan_amount)
+        or not math.isfinite(daily_due)
+        or loan_amount < 0
+        or daily_due < 0
+    ):
+        return jsonify({
+            "success": False,
+            "message": "Loan Amount and Daily Due must be finite, non-negative numbers.",
+        }), 400
+
+    # Lock the row while recalculating the balance so concurrent payment
+    # updates cannot silently overwrite the customer's latest balance.
+    try:
+        customer = Customer.query.filter_by(
+            customer_id=customer_id.strip(),
+            user_id=admin.id,
+        ).with_for_update().first()
+
+        if not customer:
+            db.session.rollback()
+            return jsonify({
+                "success": False,
+                "message": "Customer not found.",
+            }), 404
+
+        customer.name = name
+        customer.mobile = mobile
+        customer.address = address
+        customer.loan_amount = loan_amount
+        customer.daily_due = daily_due
+
+        # Preserve the existing web application's balance/status rule.
+        total_paid = float(customer.total_paid or 0)
+        calculated_balance = loan_amount - total_paid
+        if calculated_balance <= 0:
+            customer.remaining_balance = 0
+            customer.status = "Closed"
+        else:
+            customer.remaining_balance = calculated_balance
+            customer.status = "Active"
+
+        # end_date is optional; omission leaves the existing value unchanged.
+        if "end_date" in data:
+            customer.end_date = str(data.get("end_date") or "").strip()
+
+        db.session.commit()
+
+    except Exception:
+        db.session.rollback()
+        logger.exception(
+            "Error updating customer %s through mobile API.",
+            customer_id,
+        )
+        return jsonify({
+            "success": False,
+            "message": "Could not update the customer. Please try again.",
+        }), 500
+
+    return jsonify({
+        "success": True,
+        "message": "Customer updated successfully.",
+        "customer": {
+            "customer_id": customer.customer_id,
+            "name": customer.name or "",
+            "mobile": customer.mobile or "",
+            "address": customer.address or "",
+            "loan_amount": float(customer.loan_amount or 0),
+            "daily_due": float(customer.daily_due or 0),
+            "total_paid": float(customer.total_paid or 0),
+            "remaining_balance": float(customer.remaining_balance or 0),
+            "status": customer.status or "Active",
+            "start_date": customer.start_date or "",
+            "end_date": customer.end_date or "",
+        },
+    }), 200
+
+
+# ==========================
 # MOBILE CUSTOMER AMOUNT UPDATE API
 # ==========================
 
