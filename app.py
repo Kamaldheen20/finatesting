@@ -589,44 +589,9 @@ def register():
 #forget pass
 @app.route("/forgot_password", methods=["GET", "POST"])
 def forgot_password():
+    flash("For account recovery, contact your administrator for a one-time recovery code and use the KARA Finance mobile app.", "info")
+    return redirect(url_for("login"))
 
-    if request.method == "POST":
-
-        username = request.form["username"].strip()
-        mobile = request.form["mobile"].strip()
-        password = request.form["password"]
-        confirm_password = request.form["confirm_password"]
-
-        # Check password confirmation
-        if password != confirm_password:
-            flash("Passwords do not match.", "danger")
-            return redirect(url_for("forgot_password"))
-
-        # Find the user
-        admin = Admin.query.filter_by(
-            username=username,
-            mobile=mobile
-        ).first()
-
-        if not admin:
-            flash(
-                "Invalid Username or Mobile Number.",
-                "danger"
-            )
-            return redirect(url_for("forgot_password"))
-
-        # Update password
-        admin.password = generate_password_hash(password)
-
-        db.session.commit()
-
-        flash(
-            "Password updated successfully. Please login.",
-            "success"
-        )
-
-        return redirect(url_for("login"))
-    return render_template("forgot_password.html")
 # ==========================
 # DASHBOARD
 # ==========================
@@ -2994,6 +2959,7 @@ def mobile_login():
     access_token = token_serializer.dumps({
         "user_id": admin.id,
         "username": admin.username,
+        "pwd": _mobile_password_fingerprint(admin),
     })
 
     return jsonify({
@@ -3031,8 +2997,228 @@ def _get_mobile_admin():
     admin = db.session.get(Admin, user_id)
     if not admin:
         return None, "User account not found."
+    if not hmac.compare_digest(str(payload.get("pwd", "")), _mobile_password_fingerprint(admin)):
+        return None, "Session expired. Please sign in again."
 
     return admin, None
+
+
+# ---------------- Mobile v3: account, company and collection administration ----------------
+# All company and payment writes are scoped to the authenticated account.
+import hashlib
+import hmac
+import math
+from decimal import Decimal, InvalidOperation
+
+def _mobile_password_fingerprint(admin):
+    return hashlib.sha256(admin.password.encode("utf-8")).hexdigest()
+
+def _mobile_error(message, status=400):
+    return jsonify({"success": False, "message": message}), status
+
+def _mobile_company_json(settings):
+    return {key: (getattr(settings, key, "") or "").strip() for key in ("company_name", "address", "phone")}
+
+@app.route("/api/mobile/company-settings", methods=["GET", "PUT"])
+def mobile_company_settings():
+    admin, error = _get_mobile_admin()
+    if error:
+        return _mobile_error(error, 401)
+    if request.method == "GET":
+        settings = CompanySettings.query.filter_by(user_id=admin.id).order_by(CompanySettings.id).first()
+        return jsonify({"success": True, "settings": _mobile_company_json(settings)})
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _mobile_error("A valid JSON request body is required.")
+    values = {}
+    for field, limit in (("company_name", 200), ("address", 500), ("phone", 50)):
+        value = data.get(field)
+        if not isinstance(value, str) or len(value.strip()) > limit:
+            return _mobile_error(f"Invalid {field.replace('_', ' ')} (maximum {limit} characters).")
+        values[field] = value.strip()
+    if not values["company_name"]:
+        return _mobile_error("Company name is required.")
+    try:
+        # Serialize concurrent settings writes on the account row without changing the schema.
+        db.session.query(Admin).filter_by(id=admin.id).with_for_update().one()
+        settings = CompanySettings.query.filter_by(user_id=admin.id).order_by(CompanySettings.id).first()
+        if settings is None:
+            settings = CompanySettings(user_id=admin.id)
+            db.session.add(settings)
+        for field, value in values.items():
+            setattr(settings, field, value)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Company settings saved.", "settings": _mobile_company_json(settings)})
+    except Exception:
+        db.session.rollback()
+        logger.exception("Mobile company settings write failed")
+        return _mobile_error("Could not save company settings. Try again.", 500)
+
+def _mobile_money(value):
+    if isinstance(value, bool):
+        raise ValueError("invalid amount")
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError("invalid amount")
+    if not number.is_finite() or number <= 0 or number > Decimal("100000000000"):
+        raise ValueError("invalid amount")
+    if number != number.quantize(Decimal("0.01")):
+        raise ValueError("invalid precision")
+    return number
+
+@app.route("/api/mobile/payments/<int:payment_id>", methods=["PUT"])
+def mobile_edit_payment(payment_id):
+    admin, error = _get_mobile_admin()
+    if error:
+        return _mobile_error(error, 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _mobile_error("A valid JSON request body is required.")
+    try:
+        amount = _mobile_money(data.get("amount"))
+        previous_amount = _mobile_money(data.get("original_amount"))
+        new_date = datetime.strptime(data["payment_date"], "%Y-%m-%d").strftime("%Y-%m-%d")
+        old_date = datetime.strptime(data["original_date"], "%Y-%m-%d").strftime("%Y-%m-%d")
+        if new_date != data["payment_date"] or old_date != data["original_date"]:
+            raise ValueError("invalid date")
+    except (ValueError, TypeError, KeyError, InvalidOperation):
+        return _mobile_error("Enter a valid date and a positive amount with up to two decimal places.")
+    try:
+        original = Payment.query.filter_by(id=payment_id, user_id=admin.id).first()
+        if original is None:
+            return _mobile_error("Payment not found.", 404)
+        customer = Customer.query.filter_by(customer_id=original.customer_id, user_id=admin.id).with_for_update().first()
+        if customer is None:
+            db.session.rollback()
+            return _mobile_error("Customer not found.", 404)
+        payment = Payment.query.filter_by(id=payment_id, user_id=admin.id).populate_existing().with_for_update().first()
+        if payment is None:
+            db.session.rollback()
+            return _mobile_error("Payment no longer exists.", 404)
+        if payment.payment_date != old_date or Decimal(str(payment.amount)) != previous_amount:
+            db.session.rollback()
+            return _mobile_error("This payment has changed. Reload the ledger and try again.", 409)
+        if Payment.query.filter(Payment.user_id == admin.id, Payment.customer_id == customer.customer_id,
+                Payment.payment_date == new_date, Payment.id != payment.id).first():
+            db.session.rollback()
+            return _mobile_error("A different payment already exists on the selected date.", 409)
+        total = Decimal(str(customer.total_paid or 0)) - previous_amount + amount
+        loan = Decimal(str(customer.loan_amount or 0))
+        # Replicate the web balance bookkeeping, but prevent overpayments and stale writes.
+        if not total.is_finite() or not loan.is_finite() or total < 0 or total > loan + Decimal("0.005"):
+            db.session.rollback()
+            return _mobile_error("The change would produce an invalid customer balance.")
+        remaining = max(Decimal("0"), loan - total).quantize(Decimal("0.01"))
+        payment.payment_date = new_date
+        payment.amount = float(amount)
+        customer.total_paid = float(total.quantize(Decimal("0.01")))
+        customer.remaining_balance = float(remaining)
+        customer.status = "Closed" if remaining == 0 else "Active"
+        db.session.commit()
+        return jsonify({"success": True, "message": "Payment updated.", "payment": {"id": payment_id, "amount": float(amount), "payment_date": new_date}})
+    except Exception:
+        db.session.rollback()
+        logger.exception("Mobile payment edit failed")
+        return _mobile_error("Could not update payment. Reload the ledger before retrying.", 500)
+
+def _valid_mobile_password(password):
+    return isinstance(password, str) and 8 <= len(password) <= 128 and password.strip() != ""
+
+@app.route("/api/mobile/register", methods=["POST"])
+def mobile_register():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _mobile_error("A valid JSON request body is required.")
+    username, mobile, password = data.get("username"), data.get("mobile"), data.get("password")
+    if not isinstance(username, str) or not 1 <= len(username.strip()) <= 100:
+        return _mobile_error("Enter a username of up to 100 characters.")
+    if not isinstance(mobile, str) or not re.fullmatch(r"\+?[0-9]{7,15}", mobile.strip()):
+        return _mobile_error("Enter a valid mobile number, including country code if needed.")
+    if not _valid_mobile_password(password):
+        return _mobile_error("Use a password of 8 to 128 characters.")
+    username, mobile = username.strip(), mobile.strip()
+    try:
+        if Admin.query.filter((Admin.username == username) | (Admin.mobile == mobile)).first():
+            return _mobile_error("Username or mobile number is already registered.", 409)
+        db.session.add(Admin(username=username, mobile=mobile, password=generate_password_hash(password)))
+        db.session.commit()
+        return jsonify({"success": True, "message": "Account created. Sign in to continue."}), 201
+    except IntegrityError:
+        db.session.rollback()
+        return _mobile_error("Username or mobile number is already registered.", 409)
+    except Exception:
+        db.session.rollback()
+        logger.exception("Mobile account registration failed")
+        return _mobile_error("Unable to register. Try again later.", 500)
+
+@app.route("/api/mobile/change-password", methods=["POST"])
+def mobile_change_password():
+    admin, error = _get_mobile_admin()
+    if error:
+        return _mobile_error(error, 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _mobile_error("A valid JSON request body is required.")
+    current, new = data.get("current_password"), data.get("new_password")
+    if not isinstance(current, str) or len(current) > 128 or not _valid_mobile_password(new) or current == new:
+        return _mobile_error("Enter your current password and a different new password of 8 to 128 characters.")
+    try:
+        locked = Admin.query.filter_by(id=admin.id).populate_existing().with_for_update().one()
+        if not check_password_hash(locked.password, current):
+            db.session.rollback()
+            return _mobile_error("Current password is incorrect.")
+        locked.password = generate_password_hash(new)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Password changed. Sign in again."})
+    except Exception:
+        db.session.rollback()
+        logger.exception("Mobile password change failed")
+        return _mobile_error("Could not change password. Try again later.", 500)
+
+# Operator-assisted recovery: the operator must independently verify the customer's identity.
+# No email/SMS provider is assumed, and a known mobile number is not proof of identity.
+def _mobile_recovery_serializer():
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="kara-mobile-recovery-v1")
+
+import click
+
+@app.cli.command("issue-mobile-recovery-code")
+@click.argument("username")
+def issue_mobile_recovery_code(username):
+    """Issue a 15-minute code after the operator independently verifies identity."""
+    admin = Admin.query.filter_by(username=username).first()
+    if admin is None:
+        raise click.ClickException("Account not found.")
+    click.echo(_mobile_recovery_serializer().dumps({"user_id": admin.id, "pwd": _mobile_password_fingerprint(admin)}))
+
+@app.route("/api/mobile/reset-password", methods=["POST"])
+def mobile_reset_password():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _mobile_error("A valid JSON request body is required.")
+    code, password = data.get("code"), data.get("new_password")
+    if not isinstance(code, str) or len(code) > 2048 or not _valid_mobile_password(password):
+        return _mobile_error("Enter a valid recovery code and new password of 8 to 128 characters.")
+    try:
+        payload = _mobile_recovery_serializer().loads(code.strip(), max_age=900)
+        admin = Admin.query.filter_by(id=int(payload["user_id"])).with_for_update().first()
+        if admin is None or not hmac.compare_digest(str(payload.get("pwd", "")), _mobile_password_fingerprint(admin)):
+            db.session.rollback()
+            return _mobile_error("Recovery code is invalid, expired or already used.", 400)
+        admin.password = generate_password_hash(password)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Password reset. Sign in with the new password."})
+    except (ValueError, KeyError, TypeError):
+        db.session.rollback()
+        return _mobile_error("Recovery code is invalid or expired.")
+    except Exception as exc:
+        from itsdangerous import BadData
+        db.session.rollback()
+        if isinstance(exc, BadData):
+            return _mobile_error("Recovery code is invalid or expired.")
+        logger.exception("Mobile password reset failed")
+        return _mobile_error("Could not reset password. Try again later.", 500)
 
 
 @app.route("/api/mobile/dashboard", methods=["GET"])
@@ -3051,6 +3237,11 @@ def mobile_dashboard():
         datetime.now().strftime("%Y-%m-%d"),
     ).strip()
 
+    try:
+        if datetime.strptime(working_date, "%Y-%m-%d").strftime("%Y-%m-%d") != working_date:
+            raise ValueError()
+    except ValueError:
+        return _mobile_error("Invalid working date.")
     current_month = working_date[:7]
     customers = Customer.query.filter_by(user_id=admin.id).all()
 
@@ -3101,6 +3292,7 @@ def mobile_dashboard():
     return jsonify({
         "success": True,
         "workingDate": working_date,
+        "company_name": _mobile_company_json(CompanySettings.query.filter_by(user_id=admin.id).order_by(CompanySettings.id).first())["company_name"],
         "user": {
             "id": admin.id,
             "username": admin.username,
@@ -3573,7 +3765,7 @@ def mobile_customer_amount_update():
             "message": "Please enter a valid amount.",
         }), 400
 
-    if amount <= 0:
+    if not math.isfinite(amount) or amount <= 0:
         return jsonify({
             "success": False,
             "message": "Amount must be greater than zero.",
@@ -3607,6 +3799,10 @@ def mobile_customer_amount_update():
                     "collected for this date."
                 ),
             }), 409
+
+        if not math.isfinite(float(customer.remaining_balance or 0)) or amount > float(customer.remaining_balance or 0) + 0.005:
+            db.session.rollback()
+            return _mobile_error("Amount exceeds the customer remaining balance.")
 
         payment = Payment(
             customer_id=customer.customer_id,
@@ -4634,28 +4830,7 @@ def logout():
 with app.app_context():
     db.create_all()
 
-    admin = Admin.query.filter_by(username="admin").first()
-
-    if not admin:
-        admin = Admin(
-            username="admin",
-            mobile="9999999999",
-            password=generate_password_hash("admin123")
-        )
-
-        db.session.add(admin)
-        try:
-            db.session.commit()
-            logger.info("Default admin account created (username: admin).")
-        except IntegrityError:
-            # FIX (Deployment): this module runs once per gunicorn worker
-            # process on Render. With more than one worker, two workers
-            # can both see "no admin yet" and both try to insert the same
-            # row at startup; the loser previously crashed the whole
-            # worker with an unhandled IntegrityError instead of just
-            # noticing the other worker already created it.
-            db.session.rollback()
-
+    # Existing accounts are preserved. New accounts are explicitly registered.
 
 
 # ==========================
@@ -4780,13 +4955,7 @@ def mobile_customer_ledger():
         # RUN APP
         # ==========================
 
-if __name__ == "__main__":
-    app.run(
-        host="127.0.0.1",
-        port=5000,
-        debug=False,
-        use_reloader=False
-    )
+
 
 # ==========================
 # MOBILE CUSTOMER STATEMENT PDF API
@@ -5152,3 +5321,11 @@ def mobile_customer_statement_pdf(customer_id):
                 "Please try again."
             ),
         }), 500
+
+if __name__ == "__main__":
+    app.run(
+        host="127.0.0.1",
+        port=5000,
+        debug=False,
+        use_reloader=False
+    )
