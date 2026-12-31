@@ -200,6 +200,23 @@ class CompanySettings(db.Model):
     phone = db.Column(db.String(50))
 
 
+
+class MobileCustomerLocation(db.Model):
+    """One optional destination per customer; customer ownership is authoritative."""
+    __tablename__ = "mobile_customer_locations"
+    customer_pk = db.Column(db.Integer, db.ForeignKey("customers.id", ondelete="CASCADE"), primary_key=True)
+    latitude = db.Column(db.Float, nullable=False)
+    longitude = db.Column(db.Float, nullable=False)
+    source = db.Column(db.String(12), nullable=False)
+    accuracy_m = db.Column(db.Float)
+    updated_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
+    __table_args__ = (
+        db.CheckConstraint("latitude >= -90 AND latitude <= 90", name="ck_mobile_location_latitude"),
+        db.CheckConstraint("longitude >= -180 AND longitude <= 180", name="ck_mobile_location_longitude"),
+        db.CheckConstraint("source IN ('gps', 'manual')", name="ck_mobile_location_source"),
+    )
+
+
 # ==========================
 # PDF FONT HELPER
 # Supports Tamil AND English (Latin) in the same PDF — including mixed
@@ -3016,6 +3033,106 @@ def _mobile_password_fingerprint(admin):
 def _mobile_error(message, status=400):
     return jsonify({"success": False, "message": message}), status
 
+
+# ---------------- Mobile v5: optional, tenant-scoped customer destinations ----------------
+def _mobile_location_values(data):
+    """Validate coordinates before creating or changing any record."""
+    if not isinstance(data, dict):
+        raise ValueError("A valid location is required.")
+    if data.get("consent_confirmed") is not True:
+        raise ValueError("Confirm customer permission before saving a location.")
+    lat, lon = data.get("latitude"), data.get("longitude")
+    if type(lat) not in (int, float) or type(lon) not in (int, float):
+        raise ValueError("Enter valid latitude and longitude.")
+    try:
+        lat, lon = float(lat), float(lon)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError("Enter valid latitude and longitude.")
+    if not math.isfinite(lat) or not math.isfinite(lon) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("Enter valid latitude and longitude.")
+    source = data.get("source")
+    if source not in ("gps", "manual"):
+        raise ValueError("A valid location is required.")
+    accuracy = data.get("accuracy_m")
+    if source == "gps":
+        if type(accuracy) not in (int, float):
+            raise ValueError("GPS accuracy is too low. Set the pin manually or try again.")
+        try:
+            accuracy = float(accuracy)
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError("GPS accuracy is too low. Set the pin manually or try again.")
+        if not math.isfinite(accuracy) or not 0 < accuracy <= 100:
+            raise ValueError("GPS accuracy is too low. Set the pin manually or try again.")
+    else:
+        accuracy = None
+    return dict(latitude=round(lat, 7), longitude=round(lon, 7), source=source, accuracy_m=accuracy)
+
+
+def _mobile_location_json(pin):
+    if pin is None:
+        return None
+    return dict(latitude=pin.latitude, longitude=pin.longitude, source=pin.source,
+                accuracy_m=pin.accuracy_m,
+                updated_at=pin.updated_at.isoformat() if pin.updated_at else None)
+
+
+@app.route("/api/mobile/customers/<path:customer_id>/location", methods=["GET", "PUT", "DELETE"])
+def mobile_customer_location(customer_id):
+    admin, error = _get_mobile_admin()
+    if error:
+        return _mobile_error(error, 401)
+    try:
+        query = Customer.query.filter_by(customer_id=customer_id.strip(), user_id=admin.id)
+        if request.method != "GET":
+            query = query.with_for_update()
+        customer = query.first()
+        if customer is None:
+            return _mobile_error("Customer not found.", 404)
+        pin = db.session.get(MobileCustomerLocation, customer.id)
+        if request.method == "GET":
+            return jsonify(success=True, location=_mobile_location_json(pin))
+        if request.method == "DELETE":
+            if pin is not None:
+                db.session.delete(pin)
+            db.session.commit()
+            return jsonify(success=True, location=None, message="Customer location removed.")
+        try:
+            values = _mobile_location_values(request.get_json(silent=True))
+        except ValueError as exc:
+            return _mobile_error(str(exc))
+        if pin is None:
+            pin = MobileCustomerLocation(customer_pk=customer.id)
+            db.session.add(pin)
+        for key, value in values.items():
+            setattr(pin, key, value)
+        pin.updated_at = db.func.now()
+        db.session.commit()
+        return jsonify(success=True, location=_mobile_location_json(pin), message="Customer location saved.")
+    except Exception:
+        db.session.rollback()
+        logger.warning("Customer location request failed.")
+        return _mobile_error("Could not update customer location. Please try again.", 500)
+
+
+@app.route("/api/mobile/customer-locations", methods=["GET"])
+def mobile_customer_locations():
+    admin, error = _get_mobile_admin()
+    if error:
+        return _mobile_error(error, 401)
+    try:
+        rows = (db.session.query(Customer, MobileCustomerLocation)
+                .join(MobileCustomerLocation, MobileCustomerLocation.customer_pk == Customer.id)
+                .filter(Customer.user_id == admin.id)
+                .order_by(Customer.name, Customer.customer_id).all())
+        return jsonify(success=True, locations=[
+            dict(customer_id=customer.customer_id, name=customer.name,
+                 status=customer.status or "Active", location=_mobile_location_json(pin))
+            for customer, pin in rows])
+    except Exception:
+        logger.warning("Customer location list failed.")
+        return _mobile_error("Could not load customer locations. Please try again.", 500)
+
+
 def _mobile_company_json(settings):
     return {key: (getattr(settings, key, "") or "").strip() for key in ("company_name", "address", "phone")}
 
@@ -3326,6 +3443,14 @@ def mobile_add_customer():
         }), 401
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return _mobile_error("A valid JSON request body is required.")
+    pin_values = None
+    if "location" in data:
+        try:
+            pin_values = _mobile_location_values(data["location"])
+        except ValueError as exc:
+            return _mobile_error(str(exc))
 
     customer_id = str(data.get("customer_id", "")).strip()
     name = str(data.get("name", "")).strip()
@@ -3418,6 +3543,9 @@ def mobile_add_customer():
 
     try:
         db.session.add(customer)
+        if pin_values is not None:
+            db.session.flush()
+            db.session.add(MobileCustomerLocation(customer_pk=customer.id, **pin_values))
         db.session.commit()
 
     except IntegrityError:
@@ -4828,7 +4956,23 @@ def logout():
 # ==========================
 
 with app.app_context():
-    db.create_all()
+    # Create additive schema and protect the precise-location table in the same
+    # PostgreSQL transaction. No existing customer/payment rows are modified.
+    from sqlalchemy import text as _sql_text
+    with db.engine.begin() as _schema_connection:
+        db.metadata.create_all(bind=_schema_connection)
+        if _schema_connection.dialect.name == "postgresql":
+            _schema_connection.execute(_sql_text(
+                "ALTER TABLE mobile_customer_locations ENABLE ROW LEVEL SECURITY"
+            ))
+            for _api_role in ("anon", "authenticated", "PUBLIC"):
+                if _api_role == "PUBLIC" or _schema_connection.execute(
+                    _sql_text("SELECT 1 FROM pg_roles WHERE rolname = :role"), {"role": _api_role}
+                ).first():
+                    # Roles are fixed constants, not user-controlled SQL.
+                    _schema_connection.execute(_sql_text(
+                        "REVOKE ALL ON TABLE mobile_customer_locations FROM " + _api_role
+                    ))
 
     # Existing accounts are preserved. New accounts are explicitly registered.
 
