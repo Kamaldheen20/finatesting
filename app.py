@@ -233,6 +233,14 @@ class MobileCollectionWorker(db.Model):
     __table_args__ = (db.UniqueConstraint("user_id", "username", name="uq_worker_company_username"),)
 
 
+class MobileTrustedRecovery(db.Model):
+    __tablename__ = "mobile_trusted_recovery"
+    user_id = db.Column(db.Integer, db.ForeignKey("admins.id", ondelete="CASCADE"), primary_key=True)
+    digest = db.Column(db.String(64), nullable=False, unique=True)
+    password_fingerprint = db.Column(db.String(64), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+
+
 class MobileRetiredWorker(db.Model):
     __tablename__ = "mobile_retired_workers"
     worker_id = db.Column(db.Integer, db.ForeignKey("mobile_collection_workers.id", ondelete="CASCADE"), primary_key=True)
@@ -3587,6 +3595,101 @@ def mobile_reset_password():
         return _mobile_error("Could not reset password. Try again later.", 500)
 
 
+# Mobile v7.4: recovery proof created during explicit authenticated enrollment.
+# Never use a mobile number alone as proof of identity.
+def _trusted_reply(body, status=200):
+    response = jsonify(body)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store, private"
+    return response
+
+
+def _trusted_error(message, status=400):
+    return _trusted_reply({"success": False, "message": message}, status)
+
+
+@app.route("/api/mobile/trusted-recovery/enroll", methods=["POST"])
+def mobile_trusted_recovery_enroll():
+    admin, error = _get_mobile_admin()
+    if error:
+        return _trusted_error(error, 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _trusted_error("Invalid request.")
+    digest, current = data.get("device_digest"), data.get("current_password")
+    if (data.get("confirmed") is not True or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or not isinstance(current, str) or not 1 <= len(current) <= 128):
+        return _trusted_error("Confirm trusted-device recovery using your current password.")
+    try:
+        # Possession of an ordinary session alone cannot enroll a recovery device.
+        locked = Admin.query.filter_by(id=admin.id).with_for_update().populate_existing().first()
+        if not locked or not check_password_hash(locked.password, current):
+            return _trusted_error("Current password is incorrect.", 403)
+        credential = MobileTrustedRecovery.query.filter_by(user_id=locked.id).with_for_update().first()
+        if credential is None:
+            credential = MobileTrustedRecovery(user_id=locked.id)
+            db.session.add(credential)
+        credential.digest = digest
+        credential.password_fingerprint = _mobile_password_fingerprint(locked)
+        credential.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=180)
+        db.session.commit()
+        return _trusted_reply({"success": True, "message": "Trusted phone enabled."})
+    except IntegrityError:
+        db.session.rollback()
+        return _trusted_error("Could not enable trusted-phone recovery. Please sign in again.", 409)
+    except Exception:
+        db.session.rollback()
+        logger.exception("Trusted recovery enrollment failed")
+        return _trusted_error("Could not enable trusted-phone recovery. Please sign in again.", 500)
+    finally:
+        db.session.rollback()
+
+
+@app.route("/api/mobile/trusted-recovery/reset", methods=["POST"])
+def mobile_trusted_recovery_reset():
+    # A randomly generated 256-bit token is only decrypted after Android
+    # screen-lock authentication. The database stores only its SHA-256 digest.
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _trusted_error("Invalid request.")
+    mobile, token = data.get("mobile"), data.get("device_token")
+    password, confirm = data.get("new_password"), data.get("confirm_password")
+    invalid = "Trusted phone could not be verified. Use the recovery code or sign in to enable recovery again."
+    if not isinstance(mobile, str) or not re.fullmatch(r"\+?[0-9]{7,15}", mobile.strip()):
+        return _trusted_error("Enter a valid mobile number, including country code if needed.")
+    if not _valid_mobile_password(password) or password != confirm:
+        return _trusted_error("Enter matching passwords of 8 to 128 characters.")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+        return _trusted_error(invalid, 403)
+    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+    try:
+        # Digest lookup (not phone lookup) avoids account enumeration.
+        candidate = MobileTrustedRecovery.query.filter_by(digest=digest).first()
+        if candidate is None:
+            return _trusted_error(invalid, 403)
+        user_id = candidate.user_id
+        # Same lock order as enrollment and ordinary password changes.
+        admin = Admin.query.filter_by(id=user_id).with_for_update().populate_existing().first()
+        credential = MobileTrustedRecovery.query.filter_by(user_id=user_id).with_for_update().populate_existing().first()
+        if (not admin or not credential or not hmac.compare_digest(credential.digest, digest)
+            or credential.expires_at <= datetime.now(timezone.utc).replace(tzinfo=None)
+            or not hmac.compare_digest(credential.password_fingerprint, _mobile_password_fingerprint(admin))
+            or not hmac.compare_digest(str(admin.mobile).strip().encode(), mobile.strip().encode())):
+            return _trusted_error(invalid, 403)
+        # Password update and single-use token consumption are one transaction.
+        admin.password = generate_password_hash(password)
+        db.session.delete(credential)
+        db.session.commit()
+        return _trusted_reply({"success": True, "message": "Password reset. Sign in with the new password."})
+    except Exception:
+        db.session.rollback()
+        logger.exception("Trusted recovery reset failed")
+        return _trusted_error("Could not reset password. Try again later.", 500)
+    finally:
+        db.session.rollback()
+
+
 # ==========================
 # OWNER-ONLY ACCOUNT RECOVERY (v7.2)
 # ==========================
@@ -5852,7 +5955,7 @@ with app.app_context():
     with db.engine.begin() as _schema_connection:
         db.metadata.create_all(bind=_schema_connection)
         if _schema_connection.dialect.name == "postgresql":
-            for _private_table in ("mobile_customer_locations", "mobile_collection_workers", "mobile_collection_routes", "mobile_collection_route_stops", "mobile_retired_workers"):
+            for _private_table in ("mobile_customer_locations", "mobile_collection_workers", "mobile_collection_routes", "mobile_collection_route_stops", "mobile_retired_workers", "mobile_trusted_recovery"):
                 _schema_connection.execute(_sql_text("ALTER TABLE " + _private_table + " ENABLE ROW LEVEL SECURITY"))
                 for _api_role in ("anon", "authenticated", "PUBLIC"):
                     if _api_role == "PUBLIC" or _schema_connection.execute(
