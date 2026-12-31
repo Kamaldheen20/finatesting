@@ -3351,6 +3351,136 @@ def mobile_delete_ledger_payment(payment_id):
         return _mobile_error("Could not delete payment. Reload the ledger before retrying.", 500)
 
 
+# ---------------- Mobile v6.3: deletion of one fully settled customer ----------------
+def _mobile_delete_customer_serializer():
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="kara-mobile-customer-delete-v1")
+
+
+def _mobile_customer_delete_snapshot(admin, customer_pk):
+    """Lock in the same order as route payment reversal: admin, stops, customer,
+    then payment rows. All financial and personal records stay tenant scoped.
+    The caller must release this transaction even if validation fails.
+    """
+    import json
+    Admin.query.filter_by(id=admin.id).with_for_update().one()
+    # Check ownership before locking a location/stop for this customer.
+    owned = Customer.query.filter_by(id=customer_pk, user_id=admin.id).first()
+    if owned is None:
+        return None, _mobile_error("Customer not found.", 404)
+    stops = MobileRouteStop.query.filter_by(customer_pk=customer_pk).order_by(
+        MobileRouteStop.id).with_for_update().all()
+    if any(stop.user_id != admin.id for stop in stops):
+        return None, _mobile_error("Customer records are inconsistent. Deletion is blocked.", 409)
+    customer = Customer.query.filter_by(id=customer_pk, user_id=admin.id).populate_existing().with_for_update().first()
+    if customer is None:
+        return None, _mobile_error("Customer not found.", 404)
+    if str(customer.status or "").strip().lower() != "closed":
+        return None, _mobile_error("Only fully settled customers can be deleted.", 409)
+    payments = Payment.query.filter_by(user_id=admin.id, customer_id=customer.customer_id).order_by(
+        Payment.id).with_for_update().all()
+    def money(value):
+        if value is None or isinstance(value, bool):
+            raise ValueError("missing amount")
+        n = Decimal(str(value))
+        if not n.is_finite() or n < 0:
+            raise ValueError("invalid amount")
+        return n
+    try:
+        loan = money(customer.loan_amount)
+        balance = money(customer.remaining_balance)
+        recorded_paid = money(customer.total_paid)
+        total = sum((money(p.amount) for p in payments), Decimal("0"))
+        # Stored balances are floats: compare at currency precision, but
+        # reject any positive stored balance instead of rounding a debt away.
+        cent = Decimal("0.01")
+        if balance != 0 or total.quantize(cent) < loan.quantize(cent):
+            return None, _mobile_error("Only fully settled customers can be deleted.", 409)
+        if total.quantize(cent) != recorded_paid.quantize(cent):
+            return None, _mobile_error("Customer records are inconsistent. Deletion is blocked.", 409)
+    except (ValueError, TypeError, InvalidOperation, ArithmeticError):
+        return None, _mobile_error("Customer records are inconsistent. Deletion is blocked.", 409)
+    pending = PendingCustomer.query.filter_by(user_id=admin.id, customer_id=customer.customer_id).order_by(
+        PendingCustomer.id).with_for_update().all()
+    location = MobileCustomerLocation.query.filter_by(customer_pk=customer.id).with_for_update().first()
+    # Never alter another customer's route stop if the schema contains an
+    # inconsistent reference to one of these payment rows.
+    invalid_link = db.session.query(MobileRouteStop.id).join(
+        Payment, Payment.id == MobileRouteStop.payment_id).filter(
+            Payment.user_id == admin.id, Payment.customer_id == customer.customer_id,
+            MobileRouteStop.customer_pk != customer.id).first()
+    if invalid_link:
+        return None, _mobile_error("Customer records are inconsistent. Deletion is blocked.", 409)
+    # Hash all linked record fields. The token is a signed, expiring receipt
+    # for the exact preview, never a bearer credential or a deletion itself.
+    def fields(row):
+        return [str(getattr(row, column.name)) for column in row.__table__.columns]
+    snapshot = [fields(customer), [fields(p) for p in payments], [fields(p) for p in pending],
+                [fields(s) for s in stops], fields(location) if location else None]
+    fingerprint = hashlib.sha256(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    preview = dict(customer_pk=customer.id, customer_id=customer.customer_id,
+                   name=customer.name, loan_amount=float(loan), total_paid=float(total),
+                   payment_count=len(payments), pending_count=len(pending),
+                   location_count=int(location is not None), route_stop_count=len(stops))
+    return (customer, payments, pending, location, stops, fingerprint, preview), None
+
+
+@app.route("/api/mobile/customer-management/<int:customer_pk>", methods=["GET", "DELETE"])
+def mobile_manage_customer_delete(customer_pk):
+    admin, error = _get_mobile_admin()
+    if error:
+        return _mobile_error(error, 401)
+    try:
+        if request.method == "DELETE":
+            data = request.get_json(silent=True)
+            if (not isinstance(data, dict) or data.get("confirmed") is not True
+                    or not isinstance(data.get("confirmation_token"), str)
+                    or not 1 <= len(data["confirmation_token"]) <= 2048
+                    or not isinstance(data.get("customer_id"), str)):
+                return _mobile_error("Confirm the selected customer before deleting.")
+            try:
+                receipt = _mobile_delete_customer_serializer().loads(
+                    data["confirmation_token"], max_age=600)
+                if (not isinstance(receipt, dict) or receipt.get("user_id") != admin.id
+                        or receipt.get("customer_pk") != customer_pk):
+                    raise ValueError("wrong receipt")
+            except Exception:
+                return _mobile_error("Deletion confirmation expired or changed. Review the customer again.", 409)
+        result, error = _mobile_customer_delete_snapshot(admin, customer_pk)
+        if error:
+            return error
+        customer, payments, pending, location, stops, fingerprint, preview = result
+        if request.method == "GET":
+            receipt = _mobile_delete_customer_serializer().dumps(
+                dict(user_id=admin.id, customer_pk=customer.id, fingerprint=fingerprint))
+            response = jsonify(success=True, preview=preview, confirmation_token=receipt)
+            response.headers["Cache-Control"] = "no-store"
+            return response, 200
+        if (data["customer_id"] != customer.customer_id
+                or not hmac.compare_digest(str(receipt.get("fingerprint", "")), fingerprint)):
+            return _mobile_error("Deletion confirmation expired or changed. Review the customer again.", 409)
+        # Stops first, since some link to payments. Preserve route headers,
+        # worker accounts and all other customers, including identical IDs
+        # belonging to different companies.
+        for stop in stops:
+            db.session.delete(stop)
+        db.session.flush()
+        for row in payments + pending:
+            db.session.delete(row)
+        if location is not None:
+            db.session.delete(location)
+        db.session.flush()
+        db.session.delete(customer)
+        db.session.commit()
+        return jsonify(success=True, message="Customer and linked records deleted successfully.",
+                       deleted=preview), 200
+    except Exception:
+        logger.exception("Mobile completed customer deletion failed")
+        return _mobile_error("Could not delete customer. Reload the customer list before retrying.", 500)
+    finally:
+        # Roll back any failed or read-only path, and release its locks.
+        db.session.rollback()
+
+
 def _valid_mobile_password(password):
     return isinstance(password, str) and 8 <= len(password) <= 128 and password.strip() != ""
 
@@ -5428,6 +5558,8 @@ def mobile_customer_ledger():
     # ---------------------------------------------------------------
     if not customer_id:
         query = Customer.query.filter_by(user_id=admin.id)
+        if request.args.get("completed") == "1":
+            query = query.filter(db.func.lower(Customer.status) == "closed", Customer.remaining_balance == 0)
 
         if search:
             from sqlalchemy import or_
