@@ -3279,6 +3279,78 @@ def mobile_edit_payment(payment_id):
         logger.exception("Mobile payment edit failed")
         return _mobile_error("Could not update payment. Reload the ledger before retrying.", 500)
 
+@app.route("/api/mobile/payments/<int:payment_id>", methods=["DELETE"])
+def mobile_delete_ledger_payment(payment_id):
+    """Delete exactly one admin-owned payment after checking its displayed version."""
+    admin, error = _get_mobile_admin()
+    if error:
+        return _mobile_error(error, 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _mobile_error("A valid JSON request body is required.")
+    try:
+        raw = data["original_amount"]
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)) or len(str(raw)) > 64:
+            raise ValueError("invalid amount")
+        expected_amount = Decimal(str(raw))
+        expected_date = data["original_date"]
+        expected_customer = data["customer_id"]
+        if (not expected_amount.is_finite() or not isinstance(expected_date, str)
+                or not 1 <= len(expected_date) <= 50 or not isinstance(expected_customer, str)
+                or not 1 <= len(expected_customer) <= 50 or data.get("confirmed") is not True):
+            raise ValueError("invalid confirmation")
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return _mobile_error("Confirm the selected payment before deleting.")
+    try:
+        original = Payment.query.filter_by(id=payment_id, user_id=admin.id).first()
+        if original is None:
+            return _mobile_error("Payment not found.", 404)
+        # Worker collect locks a stop before its customer. Acquire linked stops
+        # first, preserving that lock order when reversing a route payment.
+        linked = MobileRouteStop.query.filter_by(user_id=admin.id, payment_id=payment_id).order_by(
+            MobileRouteStop.id).with_for_update().all()
+        customer = Customer.query.filter_by(customer_id=original.customer_id,
+                                            user_id=admin.id).with_for_update().first()
+        if customer is None:
+            db.session.rollback()
+            return _mobile_error("Customer not found.", 404)
+        payment = Payment.query.filter_by(id=payment_id, user_id=admin.id,
+                                          customer_id=customer.customer_id).populate_existing().with_for_update().first()
+        if payment is None:
+            db.session.rollback()
+            return _mobile_error("Payment no longer exists.", 404)
+        if (payment.customer_id != expected_customer or payment.payment_date != expected_date
+                or Decimal(str(payment.amount)) != expected_amount):
+            db.session.rollback()
+            return _mobile_error("This payment has changed. Reload the ledger and try again.", 409)
+        # Preserve the collected visit as historical review rather than
+        # automatically authorizing the worker to collect again.
+        for stop in linked:
+            stop.payment_id = None
+        db.session.delete(payment)
+        db.session.flush()
+        from sqlalchemy import func
+        remaining_total = db.session.query(func.coalesce(func.sum(Payment.amount), 0)).filter(
+            Payment.customer_id == customer.customer_id, Payment.user_id == admin.id).scalar()
+        total = Decimal(str(remaining_total or 0)).quantize(Decimal("0.01"))
+        loan = Decimal(str(customer.loan_amount or 0))
+        if not total.is_finite() or not loan.is_finite() or total < 0 or loan < 0:
+            db.session.rollback()
+            return _mobile_error("The change would produce an invalid customer balance.")
+        balance = max(Decimal("0"), loan - total).quantize(Decimal("0.01"))
+        customer.total_paid = float(total)
+        customer.remaining_balance = float(balance)
+        customer.status = "Closed" if balance == 0 else "Active"
+        db.session.commit()
+        return jsonify(success=True, message="Collection deleted and customer balance restored successfully.",
+                       payment_id=payment_id, customer=dict(customer_id=customer.customer_id,
+                       total_paid=float(total), remaining_balance=float(balance), status=customer.status))
+    except Exception:
+        db.session.rollback()
+        logger.exception("Mobile ledger payment deletion failed")
+        return _mobile_error("Could not delete payment. Reload the ledger before retrying.", 500)
+
+
 def _valid_mobile_password(password):
     return isinstance(password, str) and 8 <= len(password) <= 128 and password.strip() != ""
 
