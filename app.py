@@ -3580,6 +3580,163 @@ def mobile_reset_password():
         return _mobile_error("Could not reset password. Try again later.", 500)
 
 
+# ==========================
+# OWNER-ONLY ACCOUNT RECOVERY (v7.2)
+# ==========================
+# No ordinary admin, worker, or web cookie can authorize these routes.
+# Configure only the SHA-256 digest of a client-generated 256-bit random key.
+# The raw owner key never belongs in the APK, repo, database, or server logs.
+_OWNER_SESSION_SECONDS = 600
+_OWNER_PREVIEW_SECONDS = 120
+
+def _owner_key_digest():
+    value = os.getenv("KARA_OWNER_KEY_SHA256", "").strip().lower()
+    return value if re.fullmatch(r"[0-9a-f]{64}", value) else None
+
+def _owner_reply(body, status=200):
+    response = jsonify(body)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+def _owner_fail(message, status):
+    return _owner_reply({"success": False, "message": message}, status)
+
+def _owner_session_serializer():
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="kara-owner-session-v1")
+
+def _owner_preview_serializer():
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="kara-owner-recovery-preview-v1")
+
+def _owner_session():
+    digest = _owner_key_digest()
+    if not digest:
+        return None, _owner_fail("Owner console is not configured.", 403)
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer ") or len(header) > 2055:
+        return None, _owner_fail("Owner session expired. Unlock the console again.", 401)
+    try:
+        data = _owner_session_serializer().loads(header[7:].strip(), max_age=_OWNER_SESSION_SECONDS)
+        if (not isinstance(data, dict) or data.get("role") != "owner-recovery"
+                or not hmac.compare_digest(str(data.get("key", "")), digest)
+                or not re.fullmatch(r"[0-9a-f]{32}", str(data.get("session", "")))):
+            raise ValueError("Invalid owner session")
+        return data, None
+    except Exception:
+        return None, _owner_fail("Owner session expired. Unlock the console again.", 401)
+
+def _owner_json():
+    # These operations contain only small JSON payloads. Do not parse large
+    # uploads or accept query parameters / a browser's standard login cookie.
+    if request.content_length is None or request.content_length > 8192:
+        return None
+    value = request.get_json(silent=True)
+    return value if isinstance(value, dict) else None
+
+def _owner_mobile_digits(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\+?[0-9 ()-]{7,20}", value.strip()):
+        return None
+    digits = re.sub(r"[^0-9]", "", value)
+    return digits if 7 <= len(digits) <= 15 else None
+
+def _owner_identity_fingerprint(admin):
+    # Include the identity fields in a private keyed digest to invalidate a
+    # preview if either account detail changes, without embedding the mobile.
+    data = f"{admin.id}\0{admin.username}\0{admin.mobile}".encode("utf-8")
+    return hmac.new(app.config["SECRET_KEY"].encode("utf-8"), data, hashlib.sha256).hexdigest()
+
+@app.route("/api/mobile/owner/login", methods=["POST"])
+def mobile_owner_login():
+    digest = _owner_key_digest()
+    if not digest:
+        return _owner_fail("Owner console is not configured.", 403)
+    data = _owner_json()
+    key = data.get("owner_key") if data else None
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+        return _owner_fail("Invalid owner access key.", 401)
+    supplied = hashlib.sha256(key.encode("ascii")).hexdigest()
+    if not hmac.compare_digest(supplied, digest):
+        return _owner_fail("Invalid owner access key.", 401)
+    token = _owner_session_serializer().dumps({
+        "role": "owner-recovery", "key": digest, "session": secrets.token_hex(16),
+    })
+    logger.info("Owner recovery console unlocked")
+    return _owner_reply({"success": True, "owner_token": token, "expires_in": _OWNER_SESSION_SECONDS})
+
+@app.route("/api/mobile/owner/recovery-preview", methods=["POST"])
+def mobile_owner_recovery_preview():
+    owner, error = _owner_session()
+    if error is not None:
+        return error
+    data = _owner_json()
+    username = data.get("username") if data else None
+    mobile = _owner_mobile_digits(data.get("mobile")) if data else None
+    if not isinstance(username, str) or not 1 <= len(username.strip()) <= 100 or mobile is None:
+        return _owner_fail("Enter the exact username and registered mobile number.", 400)
+    username = username.strip()
+    try:
+        admin = Admin.query.filter_by(username=username).first()
+        # Only authenticated owners can reach this lookup. A full matching
+        # number is required, not merely a suffix. No broad account listing.
+        if admin is None or not hmac.compare_digest(_owner_mobile_digits(admin.mobile) or "", mobile):
+            return _owner_fail("Account details did not match.", 404)
+        preview = _owner_preview_serializer().dumps({
+            "user_id": admin.id, "pwd": _mobile_password_fingerprint(admin),
+            "identity": _owner_identity_fingerprint(admin),
+            "session": owner["session"], "key": owner["key"],
+        })
+        return _owner_reply({
+            "success": True, "username": admin.username,
+            "masked_mobile": "••••" + mobile[-4:], "preview_token": preview,
+            "expires_in": _OWNER_PREVIEW_SECONDS,
+        })
+    except Exception:
+        db.session.rollback()
+        logger.error("Owner recovery preview failed")
+        return _owner_fail("Could not verify account. Please try again.", 500)
+
+@app.route("/api/mobile/owner/recovery-issue", methods=["POST"])
+def mobile_owner_recovery_issue():
+    owner, error = _owner_session()
+    if error is not None:
+        return error
+    data = _owner_json()
+    token = data.get("preview_token") if data else None
+    if not isinstance(token, str) or len(token) > 2048 or data.get("identity_verified") is not True:
+        return _owner_fail("Confirm that you have independently verified the client's identity.", 400)
+    try:
+        preview = _owner_preview_serializer().loads(token, max_age=_OWNER_PREVIEW_SECONDS)
+        if (not isinstance(preview, dict)
+                or not hmac.compare_digest(str(preview.get("session", "")), owner["session"])
+                or not hmac.compare_digest(str(preview.get("key", "")), owner["key"])):
+            raise ValueError("Wrong session")
+        uid = int(preview["user_id"])
+    except Exception:
+        return _owner_fail("Account verification expired. Verify the account again.", 409)
+    try:
+        admin = Admin.query.filter_by(id=uid).populate_existing().with_for_update().first()
+        if (admin is None
+                or not hmac.compare_digest(str(preview.get("pwd", "")), _mobile_password_fingerprint(admin))
+                or not hmac.compare_digest(str(preview.get("identity", "")), _owner_identity_fingerprint(admin))):
+            db.session.rollback()
+            return _owner_fail("Account details changed. Verify the account again.", 409)
+        # The ordinary reset endpoint consumes this existing recovery format.
+        # Issuing the code does not change any password or any financial record.
+        code = _mobile_recovery_serializer().dumps({
+            "user_id": admin.id, "pwd": _mobile_password_fingerprint(admin),
+            "nonce": secrets.token_hex(16),
+        })
+        username = admin.username
+        db.session.rollback()   # release the read lock; absolutely no write
+        logger.info("Owner recovery code issued for account_id=%d", uid)
+        return _owner_reply({"success": True, "username": username, "recovery_code": code, "expires_in": 900})
+    except Exception:
+        db.session.rollback()
+        logger.error("Owner recovery issuance failed")
+        return _owner_fail("Could not issue recovery code. Please try again.", 500)
+
+
 @app.route("/api/mobile/dashboard", methods=["GET"])
 def mobile_dashboard():
     admin, error = _get_mobile_admin()
