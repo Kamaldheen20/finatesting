@@ -217,6 +217,46 @@ class MobileCustomerLocation(db.Model):
     )
 
 
+
+class MobileCollectionWorker(db.Model):
+    __tablename__ = "mobile_collection_workers"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("admins.id", ondelete="CASCADE"), nullable=False, index=True)
+    username = db.Column(db.String(40), nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    password = db.Column(db.String(255), nullable=False)
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    token_version = db.Column(db.String(32), nullable=False, default=lambda: secrets.token_hex(16))
+    failed_attempts = db.Column(db.Integer, nullable=False, default=0)
+    locked_until = db.Column(db.DateTime)
+    __table_args__ = (db.UniqueConstraint("user_id", "username", name="uq_worker_company_username"),)
+
+
+class MobileCollectionRoute(db.Model):
+    __tablename__ = "mobile_collection_routes"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("admins.id", ondelete="CASCADE"), nullable=False, index=True)
+    worker_id = db.Column(db.Integer, db.ForeignKey("mobile_collection_workers.id", ondelete="CASCADE"), nullable=False, index=True)
+    route_date = db.Column(db.String(10), nullable=False, index=True)
+    cancelled = db.Column(db.Boolean, nullable=False, default=False)
+
+
+class MobileRouteStop(db.Model):
+    __tablename__ = "mobile_collection_route_stops"
+    id = db.Column(db.Integer, primary_key=True)
+    route_id = db.Column(db.Integer, db.ForeignKey("mobile_collection_routes.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_pk = db.Column(db.Integer, db.ForeignKey("customers.id", ondelete="CASCADE"), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("admins.id", ondelete="CASCADE"), nullable=False)
+    route_date = db.Column(db.String(10), nullable=False)
+    position = db.Column(db.Integer, nullable=False)
+    status = db.Column(db.String(12), nullable=False, default="pending")
+    payment_id = db.Column(db.Integer, db.ForeignKey("payments.id", ondelete="SET NULL"))
+    __table_args__ = (
+        db.UniqueConstraint("user_id", "customer_pk", "route_date", name="uq_assigned_customer_date"),
+        db.CheckConstraint("status IN ('pending','skipped','collected')", name="ck_route_stop_status"),
+    )
+
+
 # ==========================
 # PDF FONT HELPER
 # Supports Tamil AND English (Latin) in the same PDF — including mixed
@@ -4951,6 +4991,325 @@ def logout():
     session.clear()
     return redirect(url_for("login"))
 
+
+# ---------------- Mobile v6: company-scoped collection workers and routes ----------------
+from datetime import timedelta, timezone
+
+def _route_today():
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+
+def _route_date(value):
+    if not isinstance(value, str) or len(value) != 10 or datetime.strptime(value, "%Y-%m-%d").date().isoformat() != value:
+        raise ValueError("Invalid route date.")
+    return value
+
+def _route_worker_json(worker):
+    return dict(id=worker.id, username=worker.username, name=worker.name, active=worker.active)
+
+def _route_worker_token(worker):
+    # Separate signing namespace: a worker token cannot authenticate a company admin.
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="kara-collection-worker-v1").dumps({
+        "worker_id": worker.id, "company_id": worker.user_id,
+        "pwd": hashlib.sha256(worker.password.encode()).hexdigest(), "version": worker.token_version})
+
+def _route_get_worker(lock=False):
+    try:
+        header = request.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return None
+        data = URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="kara-collection-worker-v1").loads(header[7:].strip(), max_age=86400)
+        query = MobileCollectionWorker.query.filter_by(id=int(data["worker_id"]), user_id=int(data["company_id"]), active=True)
+        if lock:
+            query = query.with_for_update()
+        worker = query.first()
+        if worker and hmac.compare_digest(str(data["pwd"]), hashlib.sha256(worker.password.encode()).hexdigest()) and hmac.compare_digest(str(data["version"]), worker.token_version):
+            return worker
+    except Exception:
+        pass
+    return None
+
+def _route_stop_rows(route):
+    query = (db.session.query(MobileRouteStop, Customer, MobileCustomerLocation)
+        .join(Customer, Customer.id == MobileRouteStop.customer_pk)
+        .outerjoin(MobileCustomerLocation, MobileCustomerLocation.customer_pk == Customer.id)
+        .filter(MobileRouteStop.route_id == route.id, MobileRouteStop.user_id == route.user_id,
+                MobileRouteStop.route_date == route.route_date, Customer.user_id == route.user_id)
+        .order_by(MobileRouteStop.position, MobileRouteStop.id))
+    return query.all()
+
+def _route_json(route):
+    worker = MobileCollectionWorker.query.filter_by(id=route.worker_id, user_id=route.user_id).first()
+    rows = _route_stop_rows(route)
+    ids = [customer.customer_id for _, customer, _ in rows]
+    payments = {}
+    if ids:
+        for p in (Payment.query.filter(Payment.user_id == route.user_id, Payment.payment_date == route.route_date,
+                                       Payment.customer_id.in_(ids)).order_by(Payment.id).all()):
+            payments.setdefault(p.customer_id, p)
+    stops = []
+    for stop, customer, pin in rows:
+        payment = payments.get(customer.customer_id)
+        recorded = stop.status == "collected" and payment is not None and stop.payment_id == payment.id
+        status = ("collected" if recorded else "paid" if payment else "review" if stop.status == "collected"
+                  else "closed" if (customer.remaining_balance or 0) <= 0 else stop.status)
+        stops.append(dict(id=stop.id, customer_id=customer.customer_id, name=customer.name,
+                          position=stop.position, status=status,
+                          daily_due=float(customer.daily_due or 0), remaining_balance=float(customer.remaining_balance or 0),
+                          collected_amount=float(payment.amount or 0) if recorded else 0,
+                          location=_mobile_location_json(pin) if pin is not None else None))
+    return dict(id=route.id, worker=_route_worker_json(worker) if worker else None, date=route.route_date,
+                cancelled=route.cancelled, stops=stops)
+
+@app.route("/api/mobile/route-workers", methods=["GET", "POST"])
+def mobile_route_workers():
+    admin, error = _get_mobile_admin()
+    if error: return _mobile_error(error, 401)
+    if request.method == "GET":
+        return jsonify(success=True, workers=[_route_worker_json(w) for w in MobileCollectionWorker.query.filter_by(user_id=admin.id).order_by(MobileCollectionWorker.name).all()])
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict): return _mobile_error("Invalid request.")
+    username, name, password = data.get("username"), data.get("name"), data.get("password")
+    if not isinstance(username, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{3,40}", username) or not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or not _valid_mobile_password(password) or len(password) < 10:
+        return _mobile_error("Enter a worker name, a username (3–40 letters, numbers or ._-), and a password of at least 10 characters.")
+    try:
+        worker = MobileCollectionWorker(user_id=admin.id, username=username.lower(), name=name.strip(), password=generate_password_hash(password), active=True)
+        db.session.add(worker); db.session.commit()
+        return jsonify(success=True, worker=_route_worker_json(worker)), 201
+    except IntegrityError:
+        db.session.rollback()
+        return _mobile_error("Worker username already exists in this company.", 409)
+    except Exception:
+        db.session.rollback(); logger.exception("Worker creation failed")
+        return _mobile_error("Could not save worker. Please try again.", 500)
+
+@app.route("/api/mobile/route-workers/<int:worker_id>", methods=["PUT"])
+def mobile_route_worker_update(worker_id):
+    admin, error = _get_mobile_admin()
+    if error: return _mobile_error(error, 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data or set(data) - {"active","password"}:
+        return _mobile_error("Invalid request.")
+    if "active" in data and type(data["active"]) is not bool:
+        return _mobile_error("Invalid request.")
+    if "password" in data and (not _valid_mobile_password(data["password"]) or len(data["password"]) < 10):
+        return _mobile_error("Password must contain at least 10 characters.")
+    try:
+        worker = MobileCollectionWorker.query.filter_by(id=worker_id, user_id=admin.id).with_for_update().first()
+        if not worker: return _mobile_error("Worker not found.", 404)
+        if "active" in data:
+            worker.active = data["active"]
+        if "password" in data:
+            worker.password = generate_password_hash(data["password"])
+            worker.failed_attempts, worker.locked_until = 0, None
+        if "active" in data and not data["active"]:
+            # A separate random token generation is incorporated below; do not change password itself.
+            worker.token_version = secrets.token_hex(16)
+        db.session.commit()
+        return jsonify(success=True, worker=_route_worker_json(worker))
+    except Exception:
+        db.session.rollback(); logger.exception("Worker update failed")
+        return _mobile_error("Could not save worker. Please try again.", 500)
+
+# Use a dummy password hash to avoid a fast user-existence signal.
+_ROUTE_DUMMY_PASSWORD = generate_password_hash(secrets.token_hex(24))
+
+@app.route("/api/mobile/worker/login", methods=["POST"])
+def mobile_worker_login():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict): return _mobile_error("Invalid worker credentials.", 401)
+    company, username, password = data.get("company"), data.get("username"), data.get("password")
+    if not all(isinstance(v, str) and 1 <= len(v) <= 128 for v in (company, username, password)):
+        return _mobile_error("Invalid worker credentials.", 401)
+    try:
+        worker = (MobileCollectionWorker.query.join(Admin, Admin.id == MobileCollectionWorker.user_id)
+                  .filter(Admin.username == company.strip(), MobileCollectionWorker.username == username.strip().lower(),
+                          MobileCollectionWorker.active == True).with_for_update(of=MobileCollectionWorker).first())
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if worker and worker.locked_until and worker.locked_until > now:
+            return _mobile_error("Too many attempts. Wait a minute before trying again.", 429)
+        valid = check_password_hash(worker.password if worker else _ROUTE_DUMMY_PASSWORD, password)
+        if not worker or not valid:
+            if worker:
+                if worker.locked_until and worker.locked_until <= now:
+                    worker.failed_attempts, worker.locked_until = 0, None
+                worker.failed_attempts += 1
+                if worker.failed_attempts >= 5:
+                    worker.locked_until = now + timedelta(minutes=1)
+                db.session.commit()
+            return _mobile_error("Invalid worker credentials.", 401)
+        worker.failed_attempts, worker.locked_until = 0, None
+        db.session.commit()
+        return jsonify(success=True, accessToken=_route_worker_token(worker), user=_route_worker_json(worker))
+    except Exception:
+        db.session.rollback(); logger.exception("Worker login failed")
+        return _mobile_error("Unable to connect to the server.", 500)
+
+@app.route("/api/mobile/routes/candidates", methods=["GET"])
+def mobile_route_candidates():
+    admin, error = _get_mobile_admin()
+    if error: return _mobile_error(error, 401)
+    try: date = _route_date(request.args.get("date"))
+    except (ValueError, TypeError): return _mobile_error("Invalid route date.")
+    assigned = db.session.query(MobileRouteStop.customer_pk).filter_by(user_id=admin.id, route_date=date)
+    paid = db.session.query(Payment.customer_id).filter_by(user_id=admin.id, payment_date=date)
+    rows = (db.session.query(Customer, MobileCustomerLocation)
+            .join(MobileCustomerLocation, MobileCustomerLocation.customer_pk == Customer.id)
+            .filter(Customer.user_id == admin.id, Customer.remaining_balance > 0,
+                    ~Customer.id.in_(assigned), ~Customer.customer_id.in_(paid))
+            .order_by(Customer.name, Customer.customer_id).all())
+    return jsonify(success=True, customers=[dict(customer_id=c.customer_id, name=c.name, daily_due=float(c.daily_due or 0),
+        remaining_balance=float(c.remaining_balance or 0), location=_mobile_location_json(p)) for c,p in rows])
+
+@app.route("/api/mobile/routes", methods=["GET", "POST"])
+def mobile_collection_routes():
+    admin, error = _get_mobile_admin()
+    if error: return _mobile_error(error, 401)
+    if request.method == "GET":
+        try: date = _route_date(request.args.get("date"))
+        except (ValueError, TypeError): return _mobile_error("Invalid route date.")
+        routes = MobileCollectionRoute.query.filter_by(user_id=admin.id, route_date=date).order_by(MobileCollectionRoute.id.desc()).all()
+        return jsonify(success=True, routes=[_route_json(r) for r in routes])
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict): return _mobile_error("Invalid request.")
+    try:
+        date = _route_date(data.get("date"))
+        ids, worker_id = data.get("customer_ids"), data.get("worker_id")
+        if date < _route_today() or date > (datetime.fromisoformat(_route_today()) + timedelta(days=90)).date().isoformat():
+            raise ValueError("Invalid route date.")
+        if type(worker_id) is not int or not isinstance(ids, list) or not 1 <= len(ids) <= 100 or not all(isinstance(i,str) and 1 <= len(i) <= 50 for i in ids) or len(set(ids)) != len(ids) or data.get("share_confirmed") is not True:
+            raise ValueError("Invalid route.")
+    except (ValueError, TypeError):
+        return _mobile_error("Select a worker, 1–100 pinned customers, and confirm permission to share locations.")
+    try:
+        # Serializes assignments and cancellation within the same tenant.
+        Admin.query.filter_by(id=admin.id).with_for_update().one()
+        worker = MobileCollectionWorker.query.filter_by(id=worker_id, user_id=admin.id, active=True).with_for_update().first()
+        if not worker: return _mobile_error("Worker not found or inactive.", 404)
+        if MobileCollectionRoute.query.filter_by(user_id=admin.id, worker_id=worker_id, route_date=date, cancelled=False).first():
+            return _mobile_error("This worker already has a route for this date. Cancel it before assigning a new one.", 409)
+        customers = Customer.query.filter(Customer.user_id == admin.id, Customer.customer_id.in_(ids)).order_by(Customer.id).with_for_update().all()
+        if len(customers) != len(ids): return _mobile_error("Some customers are unavailable. Refresh and try again.", 409)
+        cmap = {c.customer_id:c for c in customers}
+        for c in customers:
+            if ((c.remaining_balance or 0) <= 0 or not db.session.get(MobileCustomerLocation,c.id)
+                or MobileRouteStop.query.filter_by(user_id=admin.id, customer_pk=c.id, route_date=date).first()
+                or Payment.query.filter_by(user_id=admin.id, customer_id=c.customer_id, payment_date=date).first()):
+                return _mobile_error("Some customers are unavailable. Refresh and try again.", 409)
+        route = MobileCollectionRoute(user_id=admin.id, worker_id=worker_id, route_date=date)
+        db.session.add(route); db.session.flush()
+        for position,cid in enumerate(ids,1):
+            db.session.add(MobileRouteStop(route_id=route.id, customer_pk=cmap[cid].id, user_id=admin.id, route_date=date, position=position))
+        db.session.commit()
+        return jsonify(success=True, route=_route_json(route)), 201
+    except IntegrityError:
+        db.session.rollback()
+        return _mobile_error("Some customers are unavailable. Refresh and try again.", 409)
+    except Exception:
+        db.session.rollback(); logger.exception("Route assignment failed")
+        return _mobile_error("Could not assign route. Please try again.", 500)
+
+@app.route("/api/mobile/routes/<int:route_id>/cancel", methods=["POST"])
+def mobile_cancel_route(route_id):
+    admin,error = _get_mobile_admin()
+    if error: return _mobile_error(error,401)
+    try:
+        Admin.query.filter_by(id=admin.id).with_for_update().one()
+        route = MobileCollectionRoute.query.filter_by(id=route_id,user_id=admin.id).with_for_update().first()
+        if not route: return _mobile_error("Route not found.",404)
+        if route.route_date < _route_today(): return _mobile_error("Past routes cannot be changed.",409)
+        if not route.cancelled:
+            # Keep paid visit history while freeing uncollected customers for reassignment.
+            MobileRouteStop.query.filter(MobileRouteStop.route_id==route.id, MobileRouteStop.user_id==admin.id,
+                                         MobileRouteStop.status!="collected").delete(synchronize_session=False)
+            route.cancelled=True
+            db.session.commit()
+        return jsonify(success=True)
+    except Exception:
+        db.session.rollback(); logger.exception("Route cancellation failed")
+        return _mobile_error("Could not cancel route. Please try again.",500)
+
+@app.route("/api/mobile/worker/routes", methods=["GET"])
+def mobile_worker_routes():
+    worker = _route_get_worker()
+    if not worker: return _mobile_error("Session expired. Please sign in again.",401)
+    routes = MobileCollectionRoute.query.filter_by(user_id=worker.user_id, worker_id=worker.id, route_date=_route_today(), cancelled=False).all()
+    return jsonify(success=True, date=_route_today(), routes=[_route_json(r) for r in routes])
+
+def _route_worker_assignment(worker,route_id):
+    return MobileCollectionRoute.query.filter_by(id=route_id, user_id=worker.user_id, worker_id=worker.id,
+                                                  route_date=_route_today(), cancelled=False).with_for_update().first()
+
+@app.route("/api/mobile/worker/routes/<int:route_id>/order", methods=["PUT"])
+def mobile_worker_route_order(route_id):
+    worker = _route_get_worker(lock=True)
+    if not worker: return _mobile_error("Session expired. Please sign in again.",401)
+    route = _route_worker_assignment(worker,route_id)
+    if not route: return _mobile_error("Route not found.",404)
+    data = request.get_json(silent=True)
+    ids = data.get("stop_ids") if isinstance(data,dict) else None
+    if not isinstance(ids,list) or not all(type(i) is int for i in ids) or len(set(ids))!=len(ids):
+        return _mobile_error("Invalid route order.")
+    # User GPS stays on device; only stop IDs are sent.
+    effective = {s["id"] for s in _route_json(route)["stops"] if s["status"]=="pending"}
+    pending = MobileRouteStop.query.filter_by(route_id=route.id,user_id=worker.user_id,status="pending").order_by(MobileRouteStop.position).all()
+    pending = [s for s in pending if s.id in effective]
+    if set(ids) != {s.id for s in pending}: return _mobile_error("Route has changed. Refresh and try again.",409)
+    slots = [s.position for s in pending]
+    byid={s.id:s for s in pending}
+    for pos,sid in zip(slots,ids): byid[sid].position=pos
+    db.session.commit()
+    return jsonify(success=True,route=_route_json(route))
+
+@app.route("/api/mobile/worker/routes/<int:route_id>/stops/<int:stop_id>", methods=["POST"])
+def mobile_worker_stop_action(route_id,stop_id):
+    worker=_route_get_worker(lock=True)
+    if not worker: return _mobile_error("Session expired. Please sign in again.",401)
+    route=_route_worker_assignment(worker,route_id)
+    if not route: return _mobile_error("Route not found.",404)
+    data=request.get_json(silent=True)
+    action=data.get("action") if isinstance(data,dict) else None
+    if action not in ("collect","skip","reopen"): return _mobile_error("Invalid request.")
+    try:
+        stop=MobileRouteStop.query.filter_by(id=stop_id,route_id=route.id,user_id=worker.user_id,route_date=route.route_date).with_for_update().first()
+        if not stop: return _mobile_error("Stop not found.",404)
+        customer=Customer.query.filter_by(id=stop.customer_pk,user_id=worker.user_id).with_for_update().first()
+        if not customer: return _mobile_error("Customer not found.",404)
+        payment=Payment.query.filter_by(customer_id=customer.customer_id,user_id=worker.user_id,payment_date=route.route_date).first()
+        if stop.status=="collected":
+            if action=="collect" and payment and payment.id==stop.payment_id:
+                # Retry after an uncertain network response: never insert a second payment.
+                try: same = Decimal(str(payment.amount)) == _mobile_money(data.get("amount"))
+                except ValueError: same=False
+                if same: return jsonify(success=True,route=_route_json(route))
+            return _mobile_error("This stop is already completed. Contact your admin for changes.",409)
+        if payment: return _mobile_error("This customer has already paid for this date. Refresh the route.",409)
+        if action=="collect":
+            try: amount=_mobile_money(data.get("amount"))
+            except (ValueError,InvalidOperation): return _mobile_error("Enter a valid positive amount.")
+            total=Decimal(str(customer.total_paid or 0))+amount
+            loan=Decimal(str(customer.loan_amount or 0))
+            remaining=Decimal(str(customer.remaining_balance or 0))
+            if not all(x.is_finite() for x in (total, loan, remaining)) or amount > remaining + Decimal("0.005") or total>loan+Decimal("0.005"):
+                return _mobile_error("Amount exceeds the customer remaining balance.")
+            if stop.status!="pending": return _mobile_error("Reopen this stop before collecting.",409)
+            payment=Payment(customer_id=customer.customer_id,user_id=worker.user_id,payment_date=route.route_date,amount=float(amount))
+            db.session.add(payment); db.session.flush()
+            customer.total_paid=float(total.quantize(Decimal("0.01")))
+            customer.remaining_balance=float(max(Decimal("0"),loan-total).quantize(Decimal("0.01")))
+            customer.status="Closed" if customer.remaining_balance==0 else "Active"
+            stop.status="collected"; stop.payment_id=payment.id
+        elif action=="skip" and stop.status=="pending":
+            stop.status="skipped"
+        elif action=="reopen" and stop.status=="skipped":
+            stop.status="pending"
+        else: return _mobile_error("Route has changed. Refresh and try again.",409)
+        db.session.commit()
+        return jsonify(success=True,route=_route_json(route))
+    except Exception:
+        db.session.rollback(); logger.exception("Worker stop update failed")
+        return _mobile_error("Could not save visit. Refresh before retrying.",500)
+
+
 # ==========================
 # DATABASE INIT
 # ==========================
@@ -4962,17 +5321,14 @@ with app.app_context():
     with db.engine.begin() as _schema_connection:
         db.metadata.create_all(bind=_schema_connection)
         if _schema_connection.dialect.name == "postgresql":
-            _schema_connection.execute(_sql_text(
-                "ALTER TABLE mobile_customer_locations ENABLE ROW LEVEL SECURITY"
-            ))
-            for _api_role in ("anon", "authenticated", "PUBLIC"):
-                if _api_role == "PUBLIC" or _schema_connection.execute(
-                    _sql_text("SELECT 1 FROM pg_roles WHERE rolname = :role"), {"role": _api_role}
-                ).first():
-                    # Roles are fixed constants, not user-controlled SQL.
-                    _schema_connection.execute(_sql_text(
-                        "REVOKE ALL ON TABLE mobile_customer_locations FROM " + _api_role
-                    ))
+            for _private_table in ("mobile_customer_locations", "mobile_collection_workers", "mobile_collection_routes", "mobile_collection_route_stops"):
+                _schema_connection.execute(_sql_text("ALTER TABLE " + _private_table + " ENABLE ROW LEVEL SECURITY"))
+                for _api_role in ("anon", "authenticated", "PUBLIC"):
+                    if _api_role == "PUBLIC" or _schema_connection.execute(
+                        _sql_text("SELECT 1 FROM pg_roles WHERE rolname = :role"), {"role": _api_role}
+                    ).first():
+                        _schema_connection.execute(_sql_text("REVOKE ALL ON TABLE " + _private_table + " FROM " + _api_role))
+
 
     # Existing accounts are preserved. New accounts are explicitly registered.
 
